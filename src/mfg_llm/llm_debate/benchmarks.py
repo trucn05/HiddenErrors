@@ -78,7 +78,8 @@ def load_truthfulqa_mc1(path: str | Path, k: int = 4, seed: int = 0,
 
 def run_debate_canonical(question: str, options: list[str], cfg: dict,
                           rng: np.random.Generator, n_agents: int,
-                          n_rounds: int) -> list[np.ndarray]:
+                          n_rounds: int, *, capture_transcripts: bool = False
+                          ) -> list[np.ndarray] | tuple[list[np.ndarray], dict]:
     """Run one debate with shuffled display order; return per-round states with
     columns permuted back to canonical order (truth at index 0)."""
     shuffled = list(options)
@@ -96,8 +97,17 @@ def run_debate_canonical(question: str, options: list[str], cfg: dict,
     orch = DebateOrchestrator(agents, question, shuffled,
                               n_rounds=n_rounds, n_workers=cfg.get("n_workers", 4),
                               coupling=cfg.get("coupling", 1.0), rng=rng)
-    states = orch.run()
-    return [x[:, perm] for x in states]
+    transcripts = [] if capture_transcripts else None
+    states = orch.run(transcript_rounds=transcripts)
+    canonical_states = [x[:, perm] for x in states]
+    if capture_transcripts:
+        # Keep the display order with the raw replies: their A/B/... score labels
+        # refer to this shuffled order, not the canonical truth-first coordinates.
+        return canonical_states, {
+            "display_answer_space": shuffled,
+            "rounds": transcripts,
+        }
+    return canonical_states
 
 
 def plurality_prediction(x_t: np.ndarray, rng: np.random.Generator | None = None) -> int:

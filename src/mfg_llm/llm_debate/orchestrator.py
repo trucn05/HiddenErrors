@@ -107,11 +107,19 @@ class DebateOrchestrator:
                     results[i] = self._fallback_state(i)
         return np.stack(results, axis=0)
 
-    def run(self) -> list[np.ndarray]:
+    def run(self, *, transcript_rounds: list | None = None) -> list[np.ndarray]:
         summaries: list[str | None] = [None] * len(self.agents)  # round 0: independent
         for r in range(self.n_rounds):
+            if transcript_rounds is not None:
+                starts = [len(agent.transcript) for agent in self.agents]
             x_t = self._round(summaries)
             self.states_by_round.append(x_t)
+            if transcript_rounds is not None:
+                transcript_rounds.append([
+                    {"peer_summary": summary, "attempts": agent.transcript[start:]}
+                    for agent, start, summary in zip(self.agents, starts, summaries)
+                ])
+                print(f"Completed round {r + 1}/{self.n_rounds}", flush=True)
             summaries = self._neighbor_summaries(x_t)
         return self.states_by_round
 

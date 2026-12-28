@@ -30,7 +30,7 @@ def _resolve_key(key: str, n: int, label_idx: dict[str, int],
         return None
     if len(kn) == 1 and kn in label_idx:                       # "A"  /  "A)"  /  "A."
         return label_idx[kn]
-    m = re.match(r"^(.*?)\s*([a-j])$", kn)                      # "option a", "đáp án b"
+    m = re.match(r"^(.*?)\s*([a-j])$", kn)                      # Accept a label with an optional answer prefix.
     if m and m.group(1) in _LABEL_WORDS and m.group(2) in label_idx:
         return label_idx[m.group(2)]
     if kn in text_idx:                                          # exact option text
@@ -129,10 +129,17 @@ class DebateAgent:
                  temperature: float = 1.0, max_retries: int = 5,
                  max_flat_retries: int = 2, persona: str | None = None,
                  rate_limiter: RateLimiter | None = None,
-                 timeout: float = 60.0):
+                 timeout: float = 60.0, response_format: dict | None = None,
+                 max_tokens: int = 512):
         self.agent_id = agent_id
         self.model = model
         self.backend = backend
+        if response_format is not None and backend != "openai":
+            raise ValueError("response_format requires the OpenAI-compatible backend")
+        self.response_format = response_format
+        if max_tokens < 1:
+            raise ValueError("max_tokens must be positive")
+        self.max_tokens = int(max_tokens)
         # a distinct reasoning stance prepended to the prompt. Homogeneous agents
         # (same model, same prompt) make near-identical, *correlated* errors, so a
         # crowd of weak models can't beat a single one — this is the lever that
@@ -145,6 +152,11 @@ class DebateAgent:
         self.rate_limiter = rate_limiter
         self.parse_failures = 0  # replies that stayed flat after all re-samples
         self.transcript: list[dict] = []
+        self._request_count = 0
+        self._usage_records = 0
+        self._input_tokens = 0
+        self._output_tokens = 0
+        self.last_elicitation_usage: dict | None = None
 
         if backend == "anthropic":
             self.temperature = float(np.clip(temperature, 0.0, 1.0))
@@ -236,6 +248,8 @@ class DebateAgent:
                 val = float(v)
             except (TypeError, ValueError):
                 continue
+            if not np.isfinite(val):
+                continue
             idx = _resolve_key(str(k), n, label_idx, text_idx, answer_space)
             if idx is not None:
                 resolved.setdefault(idx, val)
@@ -257,39 +271,54 @@ class DebateAgent:
             return min(60.0, 5.0 * 2.0 ** attempt)
         return 2.0 ** attempt
 
+    def _record_usage(self, input_tokens, output_tokens) -> None:
+        if input_tokens is not None and output_tokens is not None:
+            self._usage_records += 1
+            self._input_tokens += int(input_tokens)
+            self._output_tokens += int(output_tokens)
+
     def _chat(self, prompt: str) -> str:
         if self.rate_limiter is not None:
             self.rate_limiter.acquire()
         if self.backend == "anthropic":
             response = self.client.messages.create(
                 model=self.model,
-                max_tokens=512,
+                max_tokens=self.max_tokens,
                 temperature=self.temperature,
                 messages=[{"role": "user", "content": prompt}],
             )
+            usage = getattr(response, "usage", None)
+            self._record_usage(getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
             return "".join(b.text for b in response.content if b.type == "text")
 
         if self.backend == "vertex":
             headers = {"Authorization": f"Bearer {get_vertex_token()}"}
         else:
             headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        request = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if self.response_format is not None:
+            request["response_format"] = self.response_format
         resp = self.client.post(
             f"{self.base_url}/chat/completions",
             headers=headers,
-            json={
-                "model": self.model,
-                "max_tokens": 512,
-                "temperature": self.temperature,
-                "messages": [{"role": "user", "content": prompt}],
-            },
+            json=request,
         )
         resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
+        payload = resp.json()
+        usage = payload.get("usage") or {}
+        self._record_usage(usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        return payload["choices"][0]["message"]["content"]
 
     def _chat_with_retries(self, prompt: str) -> str:
         """One reply, retrying transient/429 errors with backoff (raises if all fail)."""
         for attempt in range(self.max_retries):
             try:
+                self._request_count += 1
                 return self._chat(prompt)
             except Exception as err:
                 if attempt == self.max_retries - 1:
@@ -306,12 +335,21 @@ class DebateAgent:
         # dynamics and — with truth pinned at canonical index 0 — get scored as a
         # spurious correct vote. temperature > 0 makes a re-sample worth trying.
         x = np.zeros(len(answer_space))
+        requests, recorded = self._request_count, self._usage_records
+        input_tokens, output_tokens = self._input_tokens, self._output_tokens
         for _ in range(self.max_flat_retries + 1):
             text = self._chat_with_retries(prompt)
             scores = self._parse_scores(text, answer_space)
             self.transcript.append({"question": question, "response": text, "scores": scores})
             x = extract_opinion_state(scores, answer_space)
             if x.max() > x.min():  # informative → done
-                return x
-        self.parse_failures += 1
+                break
+        else:
+            self.parse_failures += 1
+        self.last_elicitation_usage = {
+            "requests": self._request_count - requests,
+            "requests_with_token_usage": self._usage_records - recorded,
+            "input_tokens_reported": self._input_tokens - input_tokens,
+            "output_tokens_reported": self._output_tokens - output_tokens,
+        }
         return x
