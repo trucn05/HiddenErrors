@@ -27,3 +27,8 @@ The [reproduction guide](experiments/collective_reliability/RUN.md) lists experi
 | [experiments/collective_reliability](experiments/collective_reliability/) | Bounds, prompts, experiment drivers, and analysis |
 | [run/run_reliability_v4.sh](run/run_reliability_v4.sh) | Command-line entry point for vote and claim studies |
 | [figures](figures/) and [scripts/figures](scripts/figures/) | Manuscript figures and the scripts that generate them |
+
+## License
+
+Released under the [MIT License](LICENSE).
+
